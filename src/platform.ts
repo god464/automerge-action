@@ -27,6 +27,7 @@ export function createPlatform(): ActionPlatform {
     createGit: (logger, token) => createGitRunner(logger, { token }),
     sleep,
     now: Date.now,
+    runNumber: Number(process.env.GITHUB_RUN_NUMBER) || 1,
     cloneUrl: (repoFullName) => `https://github.com/${repoFullName}.git`,
   };
 }

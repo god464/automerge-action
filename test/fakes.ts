@@ -30,6 +30,7 @@ interface FakeClientCalls {
 }
 
 export interface FakeClientOptions {
+  readonly lastPage?: number;
   readonly getPullRequest?: (
     repo: RepoRef,
     number: number,
@@ -83,9 +84,11 @@ export function createFakeClient(options: FakeClientOptions = {}): FakeClient {
     },
     listOpenPullRequests: async (repo, filter) => {
       calls.listOpenPullRequests.push({ repo, filter });
-      return options.listOpenPullRequests == null
-        ? ok([])
-        : options.listOpenPullRequests(repo, filter);
+      const result =
+        options.listOpenPullRequests == null
+          ? ok([])
+          : await options.listOpenPullRequests(repo, filter);
+      return result.ok ? ok({ items: result.value, lastPage: options.lastPage ?? null }) : result;
     },
     listPullRequestsForCommit: async (repo, sha) => {
       calls.listPullRequestsForCommit.push({ repo, sha });

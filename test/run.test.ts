@@ -42,10 +42,11 @@ async function processPullRequest(
   mode: 'update_and_merge' | 'update_only',
   existingSnapshot?: PullRequestSnapshot,
 ): Promise<RunResult> {
-  const outcome =
-    mode === 'update_only'
-      ? await processUpdateOnly(processDeps, processRepo, number, existingSnapshot)
-      : await processUpdateAndMerge(processDeps, processRepo, number);
+  if (mode === 'update_only') {
+    await processUpdateOnly(processDeps, processRepo, number, existingSnapshot);
+    return { result: 'skipped', pullRequestNumber: undefined };
+  }
+  const outcome = await processUpdateAndMerge(processDeps, processRepo, number);
   return outcome.result;
 }
 
@@ -149,10 +150,10 @@ describe('processPullRequest', () => {
 
     const result = await processPullRequest(deps({ client }), repo, 1, 'update_and_merge');
 
-    expect(result).toEqual({ result: 'merged', pullRequestNumber: 1 });
+    expect(result).toEqual({ result: 'not_ready', pullRequestNumber: 1 });
     expect(client.calls.updatePullRequestBranch).toHaveLength(1);
     expect(client.calls.mergeBaseIntoHead).toHaveLength(0);
-    expect(client.calls.mergePullRequest).toHaveLength(1);
+    expect(client.calls.mergePullRequest).toHaveLength(0);
   });
 
   it('updates a behind pull request before merging', async () => {
@@ -314,7 +315,7 @@ describe('processPullRequest', () => {
     expect(sleep.calls).toEqual([1000]);
   });
 
-  it('merges after a failed update when the refreshed snapshot is clean', async () => {
+  it('stops before refreshing when a required update fails', async () => {
     const client = createSequenceClient(
       [pullRequest({ mergeableState: 'behind' }), pullRequest()],
       { mergeBaseIntoHead: async () => err({ kind: 'conflict', message: 'cannot update' }) },
@@ -322,10 +323,10 @@ describe('processPullRequest', () => {
 
     const result = await processPullRequest(deps({ client }), repo, 1, 'update_and_merge');
 
-    expect(result).toEqual({ result: 'merged', pullRequestNumber: 1 });
-    expect(client.calls.getPullRequest).toHaveLength(2);
+    expect(result).toEqual({ result: 'not_ready', pullRequestNumber: 1 });
+    expect(client.calls.getPullRequest).toHaveLength(1);
     expect(client.calls.mergeBaseIntoHead).toHaveLength(1);
-    expect(client.calls.mergePullRequest).toHaveLength(1);
+    expect(client.calls.mergePullRequest).toHaveLength(0);
   });
 
   it('refreshes and merges when the update request reports up to date', async () => {
@@ -346,14 +347,19 @@ describe('processPullRequest', () => {
     ['updated', 'new-sha'],
   ] as const)('handles a rebase that is %s', async (_label, newHead) => {
     const client = createSequenceClient([pullRequest({ mergeableState: 'behind' }), pullRequest()]);
+    let currentHead = 'head-sha';
     const git = {
       run: async (_cwd: string, args: readonly string[]) => {
+        if (args[0] === 'rebase') currentHead = newHead;
         if (['clone', 'fetch', 'rebase', 'push'].includes(args[0] ?? ''))
           return ok({ stdout: '', exitCode: 0 });
         if (args[0] === 'merge-base') return ok({ stdout: 'base-sha', exitCode: 0 });
         if (args[0] === 'rev-list') return ok({ stdout: '', exitCode: 0 });
         if (args[0] === 'show-ref')
-          return ok({ stdout: args.includes('/HEAD') ? newHead : 'onto-sha', exitCode: 0 });
+          return ok({
+            stdout: args.includes('refs/remotes/origin/main') ? 'onto-sha' : currentHead,
+            exitCode: 0,
+          });
         throw new Error(`unexpected git command: ${args.join(' ')}`);
       },
     };
@@ -369,7 +375,7 @@ describe('processPullRequest', () => {
     expect(client.calls.mergePullRequest).toHaveLength(1);
   });
 
-  it('continues after a failed rebase update', async () => {
+  it('stops after a failed rebase update', async () => {
     const client = createSequenceClient([pullRequest({ mergeableState: 'behind' }), pullRequest()]);
     const git = {
       run: async () =>
@@ -383,8 +389,8 @@ describe('processPullRequest', () => {
       'update_and_merge',
     );
 
-    expect(result).toEqual({ result: 'merged', pullRequestNumber: 1 });
-    expect(client.calls.mergePullRequest).toHaveLength(1);
+    expect(result).toEqual({ result: 'not_ready', pullRequestNumber: 1 });
+    expect(client.calls.mergePullRequest).toHaveLength(0);
   });
 
   it('updates an unstable pull request that is behind and then merges it', async () => {
@@ -574,6 +580,65 @@ describe('processPullRequest', () => {
     expect(report.primary).toEqual({ result: 'merged', pullRequestNumber: 1 });
   });
 
+  it('updates a later page when earlier candidates need no update', async () => {
+    const client = createFakeClient({
+      listOpenPullRequests: async (_repo, filter) =>
+        ok(
+          filter.page === 1
+            ? Array.from({ length: 10 }, (_, index) => pullRequest({ number: index + 2 }))
+            : [pullRequest({ number: 12, mergeableState: 'behind' })],
+        ),
+    });
+    await runFromEvent(deps({ client }), {
+      kind: 'pull_request',
+      action: 'labeled',
+      repo,
+      pullRequestNumber: 1,
+    });
+    expect(client.calls.listOpenPullRequests.map((call) => call.filter.page)).toEqual([1, 2]);
+    expect(client.calls.mergeBaseIntoHead).toHaveLength(1);
+  });
+
+  it('starts on the next page after ten failed attempts', async () => {
+    const client = createFakeClient({
+      lastPage: 2,
+      listOpenPullRequests: async (_repo, filter) =>
+        ok(
+          Array.from({ length: filter.page === 1 ? 10 : 1 }, (_, index) =>
+            pullRequest({ number: filter.page === 1 ? index + 2 : 12, mergeableState: 'behind' }),
+          ),
+        ),
+      mergeBaseIntoHead: async () => err({ kind: 'conflict', message: 'conflict' }),
+    });
+    const event = { kind: 'pull_request', action: 'labeled', repo, pullRequestNumber: 1 } as const;
+    await runFromEvent(deps({ client, runNumber: 1 }), event);
+    expect(client.calls.mergeBaseIntoHead).toHaveLength(10);
+    expect(client.calls.listOpenPullRequests.map((call) => call.filter.page)).toEqual([1]);
+    await runFromEvent(deps({ client, runNumber: 2 }), event);
+    expect(client.calls.listOpenPullRequests.map((call) => call.filter.page)).toEqual([1, 1, 2]);
+    expect(client.calls.mergeBaseIntoHead).toHaveLength(20);
+  });
+
+  it('limits snapshot checks when all candidates are current', async () => {
+    const client = createFakeClient({
+      lastPage: 100,
+      listOpenPullRequests: async (_repo, filter) =>
+        ok(
+          Array.from({ length: 10 }, (_, index) =>
+            pullRequest({ number: (filter.page ?? 1) * 10 + index, mergeableState: null }),
+          ),
+        ),
+    });
+    await runFromEvent(deps({ client, runNumber: 50 }), {
+      kind: 'pull_request',
+      action: 'labeled',
+      repo,
+      pullRequestNumber: 1,
+    });
+    expect(client.calls.listOpenPullRequests.map((call) => call.filter.page)).toEqual([1, 50, 51]);
+    expect(client.calls.getPullRequest.filter((call) => call.number !== 1)).toHaveLength(20);
+  });
+
   it('caps the number of other pull requests updated after a merge', async () => {
     const listed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((number) =>
       pullRequest({ number, mergeableState: 'behind' }),
@@ -678,7 +743,7 @@ describe('runFromEvent', () => {
     expect(report.primary.result).toEqual('skipped');
     expect(client.calls.listOpenPullRequests.at(0)).toEqual({
       repo,
-      filter: { base: 'main', perPage: 10 },
+      filter: { base: 'main', perPage: 10, page: 1 },
     });
     expect(client.calls.getPullRequest).toHaveLength(0);
     expect(client.calls.mergeBaseIntoHead).toHaveLength(1);

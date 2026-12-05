@@ -178,17 +178,18 @@ describe('listOpenPullRequests', () => {
     }));
 
     const snapshots = expectOk(
-      await client.listOpenPullRequests(repo, { base: 'main', perPage: 10 }),
+      await client.listOpenPullRequests(repo, { base: 'main', perPage: 10, page: 2 }),
     );
 
     expect(requests).toHaveLength(1);
     expect(requests[0]?.url.pathname).toEqual('/repos/owner/repo/pulls');
     expect(requests[0]?.url.searchParams.get('state')).toEqual('open');
-    expect(requests[0]?.url.searchParams.get('sort')).toEqual('updated');
-    expect(requests[0]?.url.searchParams.get('direction')).toEqual('desc');
+    expect(requests[0]?.url.searchParams.get('sort')).toEqual('created');
+    expect(requests[0]?.url.searchParams.get('direction')).toEqual('asc');
     expect(requests[0]?.url.searchParams.get('per_page')).toEqual('10');
+    expect(requests[0]?.url.searchParams.get('page')).toEqual('2');
     expect(requests[0]?.url.searchParams.get('base')).toEqual('main');
-    expect(snapshots.map((snapshot) => snapshot.number)).toEqual([7, 8]);
+    expect(snapshots.items.map((snapshot) => snapshot.number)).toEqual([7, 8]);
   });
 
   it('accepts a legitimate empty list', async () => {
@@ -196,7 +197,7 @@ describe('listOpenPullRequests', () => {
 
     expect(
       expectOk(await client.listOpenPullRequests(repo, { base: 'main', perPage: 10 })),
-    ).toEqual([]);
+    ).toEqual({ items: [], lastPage: null });
   });
 
   it.each([

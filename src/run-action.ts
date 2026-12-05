@@ -26,6 +26,7 @@ export interface ActionPlatform {
   readonly createGit: (logger: Logger, token: string) => GitRunner;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
+  readonly runNumber?: number;
   readonly cloneUrl: (repoFullName: string) => string;
 }
 
@@ -69,6 +70,7 @@ function runtimeFor(platform: ActionPlatform, config: Config) {
     git: platform.createGit(platform.logger, config.githubToken),
     sleep: platform.sleep,
     now: platform.now,
+    runNumber: platform.runNumber ?? 1,
     cloneUrl: platform.cloneUrl,
   };
 }

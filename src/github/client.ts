@@ -15,6 +15,7 @@ export type GitHubError =
 export interface PullRequestFilter {
   readonly base: string;
   readonly perPage: number;
+  readonly page?: number;
 }
 
 export interface CompareResult {
@@ -54,7 +55,12 @@ export interface GitHubClient {
   readonly listOpenPullRequests: (
     repo: RepoRef,
     filter: PullRequestFilter,
-  ) => Promise<Result<readonly PullRequestSnapshot[], GitHubError>>;
+  ) => Promise<
+    Result<
+      { readonly items: readonly PullRequestSnapshot[]; readonly lastPage: number | null },
+      GitHubError
+    >
+  >;
   readonly listPullRequestsForCommit: (
     repo: RepoRef,
     sha: string,

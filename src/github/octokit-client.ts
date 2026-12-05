@@ -313,22 +313,31 @@ export function createGitHubClient(octokit: GitHubApi): GitHubClient {
         parsePullRequest,
       ),
 
-    listOpenPullRequests: (repo, filter) =>
-      runRequest(
-        async () =>
-          (
-            await octokit.rest.pulls.list({
-              owner: repo.owner,
-              repo: repo.repo,
-              state: 'open',
-              sort: 'updated',
-              direction: 'desc',
-              per_page: filter.perPage,
-              base: filter.base,
-            })
-          ).data,
-        parsePullRequestList,
-      ),
+    listOpenPullRequests: async (repo, filter) => {
+      let lastPage: number | null = null;
+      return runRequest(
+        async () => {
+          const response = await octokit.rest.pulls.list({
+            owner: repo.owner,
+            repo: repo.repo,
+            state: 'open',
+            sort: 'created',
+            direction: 'asc',
+            page: filter.page,
+            per_page: filter.perPage,
+            base: filter.base,
+          });
+          const lastUrl = response.headers.link?.match(/<([^>]+)>;\s*rel="last"/)?.[1];
+          const page = lastUrl && Number(new URL(lastUrl).searchParams.get('page'));
+          if (typeof page === 'number' && Number.isSafeInteger(page) && page > 0) lastPage = page;
+          return response.data;
+        },
+        (data) => {
+          const items = parsePullRequestList(data);
+          return items && { items, lastPage };
+        },
+      );
+    },
 
     listPullRequestsForCommit: (repo, sha) =>
       runRequest(

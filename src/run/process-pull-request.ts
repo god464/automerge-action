@@ -25,6 +25,7 @@ import { resolvePullRequestSnapshot, resolveUpdateSnapshot } from './resolve-sta
 import type { RunResult } from './result';
 
 export interface ProcessDeps {
+  readonly runNumber?: number;
   readonly config: Config;
   readonly client: GitHubClient;
   readonly logger: Logger;
@@ -39,14 +40,10 @@ export interface ProcessOutcome {
   readonly mergedSnapshot: PullRequestSnapshot | null;
 }
 
-function skippedOutcome(): ProcessOutcome {
-  return { result: { result: 'skipped', pullRequestNumber: undefined }, mergedSnapshot: null };
-}
-
 async function updateForkBranch(
   deps: ProcessDeps,
   pullRequest: PullRequestSnapshot,
-): Promise<void> {
+): Promise<'attempted' | 'failed'> {
   const result = await deps.client.updatePullRequestBranch({
     repo: pullRequest.repo,
     number: pullRequest.number,
@@ -56,17 +53,20 @@ async function updateForkBranch(
     deps.logger.warning(
       `Failed to request branch update for PR #${pullRequest.number}: ${result.error.kind}`,
     );
-    return;
+    return 'failed';
   }
   deps.logger.info(`Requested branch update for PR #${pullRequest.number}`);
+  return 'attempted';
 }
 
-async function applyUpdate(deps: ProcessDeps, pullRequest: PullRequestSnapshot): Promise<void> {
+async function applyUpdate(
+  deps: ProcessDeps,
+  pullRequest: PullRequestSnapshot,
+): Promise<'attempted' | 'failed'> {
   if (deps.config.updateMethod === 'merge') {
     const headRepo = pullRequest.head.repo;
     if (headRepo != null && !sameRepo(headRepo, pullRequest.repo)) {
-      await updateForkBranch(deps, pullRequest);
-      return;
+      return updateForkBranch(deps, pullRequest);
     }
 
     const result = await deps.client.mergeBaseIntoHead({
@@ -78,14 +78,14 @@ async function applyUpdate(deps: ProcessDeps, pullRequest: PullRequestSnapshot):
       deps.logger.warning(
         `Failed to update PR #${pullRequest.number} via merge: ${result.error.kind}`,
       );
-      return;
+      return 'failed';
     }
     if (result.value.kind === 'up_to_date') {
       deps.logger.info(`PR #${pullRequest.number} is already up to date`);
-      return;
+      return 'attempted';
     }
     deps.logger.info(`Updated PR #${pullRequest.number} to ${result.value.sha}`);
-    return;
+    return 'attempted';
   }
 
   const result = await rebaseOntoBase(
@@ -94,14 +94,15 @@ async function applyUpdate(deps: ProcessDeps, pullRequest: PullRequestSnapshot):
   );
   if (!result.ok) {
     deps.logger.warning(`Failed to rebase PR #${pullRequest.number}: ${result.error.kind}`);
-    return;
+    return 'failed';
   }
   if (result.value == null) {
     deps.logger.info(`PR #${pullRequest.number} is already up to date`);
-    return;
+    return 'attempted';
   }
 
   deps.logger.info(`Rebased PR #${pullRequest.number} to ${result.value}`);
+  return 'attempted';
 }
 
 async function resolveBehind(
@@ -130,7 +131,7 @@ async function resolveBehind(
   return behindStatus(compare.value.behindBy, pullRequest.mergeableState);
 }
 
-type UpdateOutcome = 'skipped' | 'attempted' | 'unknown';
+type UpdateOutcome = 'skipped' | 'attempted' | 'unknown' | 'failed';
 
 async function maybeUpdate(
   deps: ProcessDeps,
@@ -164,8 +165,7 @@ async function maybeUpdate(
   deps.logger.info(
     `Updating PR #${pullRequest.number} (${pullRequest.head.ref} -> ${pullRequest.base.ref}) via ${decision.method}`,
   );
-  await applyUpdate(deps, pullRequest);
-  return 'attempted';
+  return applyUpdate(deps, pullRequest);
 }
 
 async function applyMerge(
@@ -208,6 +208,12 @@ async function updateThenMerge(
   pullRequest: PullRequestSnapshot,
 ): Promise<ProcessOutcome> {
   const outcome = await maybeUpdate(deps, pullRequest);
+  if (outcome === 'failed') {
+    return {
+      result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
+      mergedSnapshot: null,
+    };
+  }
   if (outcome === 'unknown') {
     deps.logger.warning(
       `Refusing to merge PR #${pullRequest.number} because its state relative to the base is unknown`,
@@ -264,38 +270,50 @@ async function updateThenMerge(
   };
 }
 
+async function* listPullRequestsByBase(deps: ProcessDeps, repo: RepoRef, base: string) {
+  const readPage = (page: number) =>
+    deps.client.listOpenPullRequests(repo, { base, page, perPage: MAX_PULL_REQUESTS_PER_LIST });
+  const first = await readPage(1);
+  if (!first.ok) {
+    deps.logger.warning(`Failed to list pull requests based on ${base}: ${first.error.kind}`);
+    return;
+  }
+  const { lastPage } = first.value;
+  let page = lastPage == null ? 1 : 1 + (((deps.runNumber ?? 1) - 1) % lastPage);
+  for (let scanned = 0; scanned < 2; scanned += 1) {
+    const summaries = page === 1 ? first : await readPage(page);
+    if (!summaries.ok) {
+      deps.logger.warning(`Failed to list pull requests based on ${base}: ${summaries.error.kind}`);
+      return;
+    }
+    yield* summaries.value.items;
+    if (
+      lastPage === 1 ||
+      (lastPage == null && summaries.value.items.length < MAX_PULL_REQUESTS_PER_LIST)
+    )
+      return;
+    page = page === lastPage ? 1 : page + 1;
+  }
+}
+
 export async function updatePullRequestsByBase(
   deps: ProcessDeps,
   repo: RepoRef,
   base: string,
   excludeNumber?: number,
 ): Promise<void> {
-  const summaries = await deps.client.listOpenPullRequests(repo, {
-    base,
-    perPage: MAX_PULL_REQUESTS_PER_LIST,
-  });
-  if (!summaries.ok) {
-    deps.logger.warning(`Failed to list pull requests based on ${base}: ${summaries.error.kind}`);
-    return;
-  }
-
   const seen = new Set<number>();
-  let processed = 0;
-
-  for (const pullRequest of summaries.value) {
+  let attempts = 0;
+  for await (const pullRequest of listPullRequestsByBase(deps, repo, base)) {
     if (pullRequest.number === excludeNumber || seen.has(pullRequest.number)) continue;
-    if (processed === MAX_PULL_REQUESTS_PER_LIST) break;
-
     seen.add(pullRequest.number);
-    await processUpdateOnly(deps, repo, pullRequest.number, pullRequest);
-    processed += 1;
+    const outcome = await processUpdateOnly(deps, repo, pullRequest.number, pullRequest);
+    if (outcome === 'attempted' || outcome === 'failed') attempts += 1;
+    if (attempts === MAX_PULL_REQUESTS_PER_LIST) {
+      deps.logger.info(`Reached update limit for ${base} after ${attempts} attempts`);
+      return;
+    }
   }
-
-  if (processed === 0) {
-    deps.logger.debug(`No open pull requests based on ${base}`);
-    return;
-  }
-  deps.logger.info(`Processed ${processed} pull request(s) based on ${base}`);
 }
 
 export async function processUpdateOnly(
@@ -303,12 +321,12 @@ export async function processUpdateOnly(
   repo: RepoRef,
   number: number,
   existingSnapshot?: PullRequestSnapshot,
-): Promise<ProcessOutcome> {
+): Promise<UpdateOutcome> {
   if (existingSnapshot != null) {
     const ineligible = updateEligibility(existingSnapshot, deps.config.updateLabels);
     if (ineligible != null) {
       deps.logger.info(`Skipping update for PR #${number}: ${ineligible}`);
-      return skippedOutcome();
+      return 'skipped';
     }
   }
 
@@ -321,7 +339,7 @@ export async function processUpdateOnly(
 
   if (!snapshot.ok) {
     deps.logger.warning(`Failed to fetch PR #${number}: ${snapshot.error.kind}`);
-    return skippedOutcome();
+    return 'skipped';
   }
 
   const updateOutcome = await maybeUpdate(deps, snapshot.value);
@@ -334,7 +352,7 @@ export async function processUpdateOnly(
       `Mergeability still unknown for PR #${number} after 2 attempts; skipping update`,
     );
   }
-  return skippedOutcome();
+  return updateOutcome;
 }
 
 export async function processUpdateAndMerge(
