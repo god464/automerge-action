@@ -1,6 +1,6 @@
 {
   "name": "automerge-action",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "description": "GitHub action to automatically update and merge pull requests",
   "license": "MIT",
