@@ -2,10 +2,9 @@
 
 ## [1.0.9](https://github.com/god464/automerge-action/compare/v1.0.8...v1.0.9) (2026-12-27)
 
-
 ### Bug Fixes
 
-* fix self-learn ([abd249d](https://github.com/god464/automerge-action/commit/abd249dc36a03a9087de3c22ccf8c7395aa217be))
+- fix self-learn ([abd249d](https://github.com/god464/automerge-action/commit/abd249dc36a03a9087de3c22ccf8c7395aa217be))
 
 ## [1.0.8](https://github.com/god464/automerge-action/compare/v1.0.7...v1.0.8) (2026-12-05)
 
