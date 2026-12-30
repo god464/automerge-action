@@ -21,11 +21,15 @@ import type { GitHubClient, GitHubError } from '@/github/client';
 import { ok, type Result } from '@/result';
 
 import { MAX_PULL_REQUESTS_PER_LIST } from './limits';
-import { resolvePullRequestSnapshot, resolveUpdateSnapshot } from './resolve-state';
+import {
+  resolvePullRequestSnapshot,
+  resolveUpdateSnapshot,
+  UPDATE_ONLY_MAX_ATTEMPTS,
+} from './resolve-state';
 import type { RunResult } from './result';
 
 export interface ProcessDeps {
-  readonly runNumber?: number;
+  readonly runNumber: number;
   readonly config: Config;
   readonly client: GitHubClient;
   readonly logger: Logger;
@@ -137,9 +141,9 @@ async function maybeUpdate(
   deps: ProcessDeps,
   pullRequest: PullRequestSnapshot,
 ): Promise<UpdateOutcome> {
-  const ineligibleReason = updateEligibility(pullRequest, deps.config.updateLabels);
-  if (ineligibleReason != null) {
-    deps.logger.info(`Skipping update for PR #${pullRequest.number}: ${ineligibleReason}`);
+  const eligibility = updateEligibility(pullRequest, deps.config.updateLabels);
+  if (eligibility != null) {
+    deps.logger.info(`Skipping update for PR #${pullRequest.number}: ${eligibility}`);
     return 'skipped';
   }
 
@@ -207,21 +211,20 @@ async function updateThenMerge(
   deps: ProcessDeps,
   pullRequest: PullRequestSnapshot,
 ): Promise<ProcessOutcome> {
+  const notReady = (): ProcessOutcome => ({
+    result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
+    mergedSnapshot: null,
+  });
+
   const outcome = await maybeUpdate(deps, pullRequest);
   if (outcome === 'failed') {
-    return {
-      result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
-      mergedSnapshot: null,
-    };
+    return notReady();
   }
   if (outcome === 'unknown') {
     deps.logger.warning(
       `Refusing to merge PR #${pullRequest.number} because its state relative to the base is unknown`,
     );
-    return {
-      result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
-      mergedSnapshot: null,
-    };
+    return notReady();
   }
 
   const current =
@@ -232,10 +235,7 @@ async function updateThenMerge(
     deps.logger.warning(
       `Failed to refresh PR #${pullRequest.number} after update: ${current.error.kind}`,
     );
-    return {
-      result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
-      mergedSnapshot: null,
-    };
+    return notReady();
   }
 
   const decision = decideMerge({
@@ -264,10 +264,7 @@ async function updateThenMerge(
   } else {
     deps.logger.info(`PR #${pullRequest.number} is not ready: ${decision.reason}`);
   }
-  return {
-    result: { result: 'not_ready', pullRequestNumber: pullRequest.number },
-    mergedSnapshot: null,
-  };
+  return notReady();
 }
 
 async function* listPullRequestsByBase(deps: ProcessDeps, repo: RepoRef, base: string) {
@@ -279,7 +276,7 @@ async function* listPullRequestsByBase(deps: ProcessDeps, repo: RepoRef, base: s
     return;
   }
   const { lastPage } = first.value;
-  let page = lastPage == null ? 1 : 1 + (((deps.runNumber ?? 1) - 1) % lastPage);
+  let page = lastPage == null ? 1 : 1 + ((deps.runNumber - 1) % lastPage);
   for (let scanned = 0; scanned < 2; scanned += 1) {
     const summaries = page === 1 ? first : await readPage(page);
     if (!summaries.ok) {
@@ -323,9 +320,9 @@ export async function processUpdateOnly(
   existingSnapshot?: PullRequestSnapshot,
 ): Promise<UpdateOutcome> {
   if (existingSnapshot != null) {
-    const ineligible = updateEligibility(existingSnapshot, deps.config.updateLabels);
-    if (ineligible != null) {
-      deps.logger.info(`Skipping update for PR #${number}: ${ineligible}`);
+    const existingEligibility = updateEligibility(existingSnapshot, deps.config.updateLabels);
+    if (existingEligibility != null) {
+      deps.logger.info(`Skipping update for PR #${number}: ${existingEligibility}`);
       return 'skipped';
     }
   }
@@ -349,7 +346,7 @@ export async function processUpdateOnly(
     !shouldProbeBehind(snapshot.value)
   ) {
     deps.logger.warning(
-      `Mergeability still unknown for PR #${number} after 2 attempts; skipping update`,
+      `Mergeability still unknown for PR #${number} after ${UPDATE_ONLY_MAX_ATTEMPTS} attempts; skipping update`,
     );
   }
   return updateOutcome;

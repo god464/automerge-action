@@ -1,11 +1,12 @@
 import type { RepoRef } from '@/domain/pull-request';
-import { assertNever } from '@/result';
+import { assertNever, isOneOf } from '@/result';
 
 import type {
   CheckSuiteEvent,
   ParsedEvent,
   PullRequestAction,
   PullRequestEvent,
+  PullRequestRef,
   PullRequestReviewEvent,
   StatusEvent,
   WorkflowRunEvent,
@@ -32,7 +33,7 @@ export type EventTargets =
   | { readonly kind: 'unsupported'; readonly eventName: string };
 
 function resolvePullRequest(event: PullRequestEvent): EventTargets {
-  return (RELEVANT_PULL_REQUEST_ACTIONS as readonly string[]).includes(event.action)
+  return isOneOf(event.action, RELEVANT_PULL_REQUEST_ACTIONS)
     ? { kind: 'pull_request', repo: event.repo, number: event.pullRequestNumber }
     : { kind: 'ignored', reason: `pull_request action ignored: ${event.action}` };
 }
@@ -46,17 +47,37 @@ function resolvePullRequestReview(event: PullRequestReviewEvent): EventTargets {
       };
 }
 
-function resolveWorkflowRunPullRequest(event: WorkflowRunEvent): EventTargets {
-  if (event.pullRequests.length > 0)
+function numbersOrByCommit(input: {
+  readonly repo: RepoRef;
+  readonly pullRequests: readonly PullRequestRef[];
+  readonly headSha: string | null;
+  readonly ignoredReason: string;
+}): EventTargets {
+  if (input.pullRequests.length > 0)
     return {
       kind: 'pull_requests',
-      repo: event.repo,
-      numbers: event.pullRequests.map((pullRequest) => pullRequest.number),
+      repo: input.repo,
+      numbers: input.pullRequests.map((pullRequest) => pullRequest.number),
     };
 
-  return event.headSha == null
-    ? { kind: 'ignored', reason: 'workflow_run has no associated pull request' }
-    : { kind: 'pull_requests_by_commit', repo: event.repo, sha: event.headSha };
+  return input.headSha == null
+    ? { kind: 'ignored', reason: input.ignoredReason }
+    : { kind: 'pull_requests_by_commit', repo: input.repo, sha: input.headSha };
+}
+
+function checkCompletion(action: string, conclusion: string | null): EventTargets | null {
+  if (action !== 'completed') return { kind: 'not_ready', reason: 'check_incomplete' };
+  if (conclusion !== 'success') return { kind: 'not_ready', reason: 'check_failed' };
+  return null;
+}
+
+function resolveWorkflowRunPullRequest(event: WorkflowRunEvent): EventTargets {
+  return numbersOrByCommit({
+    repo: event.repo,
+    pullRequests: event.pullRequests,
+    headSha: event.headSha,
+    ignoredReason: 'workflow_run has no associated pull request',
+  });
 }
 
 function resolveWorkflowRunPush(event: WorkflowRunEvent): EventTargets {
@@ -66,9 +87,8 @@ function resolveWorkflowRunPush(event: WorkflowRunEvent): EventTargets {
 }
 
 function resolveWorkflowRun(event: WorkflowRunEvent): EventTargets {
-  if (event.action !== 'completed') return { kind: 'not_ready', reason: 'check_incomplete' };
-
-  if (event.conclusion !== 'success') return { kind: 'not_ready', reason: 'check_failed' };
+  const incomplete = checkCompletion(event.action, event.conclusion);
+  if (incomplete != null) return incomplete;
 
   if (event.triggerEvent === 'pull_request') return resolveWorkflowRunPullRequest(event);
 
@@ -78,20 +98,15 @@ function resolveWorkflowRun(event: WorkflowRunEvent): EventTargets {
 }
 
 function resolveCheckSuite(event: CheckSuiteEvent): EventTargets {
-  if (event.action !== 'completed') return { kind: 'not_ready', reason: 'check_incomplete' };
+  const incomplete = checkCompletion(event.action, event.conclusion);
+  if (incomplete != null) return incomplete;
 
-  if (event.conclusion !== 'success') return { kind: 'not_ready', reason: 'check_failed' };
-
-  if (event.pullRequests.length > 0)
-    return {
-      kind: 'pull_requests',
-      repo: event.repo,
-      numbers: event.pullRequests.map((pullRequest) => pullRequest.number),
-    };
-
-  return event.headSha == null
-    ? { kind: 'ignored', reason: 'check_suite has no associated pull request' }
-    : { kind: 'pull_requests_by_commit', repo: event.repo, sha: event.headSha };
+  return numbersOrByCommit({
+    repo: event.repo,
+    pullRequests: event.pullRequests,
+    headSha: event.headSha,
+    ignoredReason: 'check_suite has no associated pull request',
+  });
 }
 
 function resolveStatus(event: StatusEvent): EventTargets {

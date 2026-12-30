@@ -7,7 +7,7 @@ import {
   UPDATE_METHODS,
   type UpdateMethod,
 } from '@/domain/methods';
-import { err, ok, type Result } from '@/result';
+import { err, isOneOf, ok, type Result } from '@/result';
 
 export const INPUT_NAMES = [
   'github-token',
@@ -60,8 +60,8 @@ function parseEnum<T extends string>({
   const raw = inputs[input];
   const value = raw == null || raw.trim().length === 0 ? fallback : raw.trim().toLowerCase();
 
-  return (allowed as readonly string[]).includes(value)
-    ? ok(value as T)
+  return isOneOf(value, allowed)
+    ? ok(value)
     : err([{ kind: 'invalid_enum', input, value: raw ?? '', allowed }]);
 }
 

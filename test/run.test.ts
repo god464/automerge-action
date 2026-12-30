@@ -24,6 +24,7 @@ const repo = { owner: 'owner', repo: 'repo' };
 
 function deps(overrides: Partial<ProcessDeps> = {}): ProcessDeps {
   return {
+    runNumber: 1,
     config: config(),
     client: createFakeClient(),
     logger: createFakeLogger(),

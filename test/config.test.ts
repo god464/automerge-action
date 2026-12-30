@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseConfig } from '@/config/config';
-import { matchesLabelFilter, parseLabelFilter } from '@/domain/labels';
+import { labelSkipReason, parseLabelFilter } from '@/domain/labels';
 import { assertNever } from '@/result';
 
 import { expectOk } from './factories';
@@ -103,15 +103,15 @@ describe('parseConfig', () => {
 
 describe('labels', () => {
   it('matches empty filters', () => {
-    expect(matchesLabelFilter([], { required: [], blocking: [] })).toBe(true);
+    expect(labelSkipReason([], { required: [], blocking: [] })).toBe(null);
   });
 
   it('requires every required label and no blocking label', () => {
     const filter = { required: ['automerge', 'ready'], blocking: ['wip'] };
 
-    expect(matchesLabelFilter(['automerge', 'ready'], filter)).toBe(true);
-    expect(matchesLabelFilter(['automerge'], filter)).toBe(false);
-    expect(matchesLabelFilter(['automerge', 'ready', 'wip'], filter)).toBe(false);
+    expect(labelSkipReason(['automerge', 'ready'], filter)).toBe(null);
+    expect(labelSkipReason(['automerge'], filter)).toBe('required_label_missing');
+    expect(labelSkipReason(['automerge', 'ready', 'wip'], filter)).toBe('blocking_label');
   });
 
   it('ignores a lone exclamation mark', () => {

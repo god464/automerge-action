@@ -48,7 +48,3 @@ export function labelSkipReason(
   const hasAllRequired = filter.required.every((label) => labels.includes(label));
   return hasAllRequired ? null : 'required_label_missing';
 }
-
-export function matchesLabelFilter(labels: readonly string[], filter: LabelFilter): boolean {
-  return labelSkipReason(labels, filter) == null;
-}

@@ -96,7 +96,7 @@ async function execute(
   args: readonly string[],
   cwd: string,
   timeoutMs: number | undefined,
-  env: Readonly<Record<string, string>>,
+  env: Readonly<NodeJS.ProcessEnv>,
 ): Promise<ProcessResult> {
   const { promise, resolve, reject } = Promise.withResolvers<ProcessResult>();
   let settled = false;
@@ -106,7 +106,7 @@ async function execute(
 
   const child = spawn('git', [...GIT_IDENTITY_ARGS, ...args], {
     cwd,
-    env: { ...process.env, ...env },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
   });
@@ -154,7 +154,9 @@ async function execute(
 }
 
 export function createGitRunner(logger: Logger, options: GitRunnerOptions = {}): GitRunner {
-  const env = authEnv(options.token);
+  // Merge once at creation: both inputs are constant for the runner's lifetime,
+  // and every spawned git process otherwise pays a full environment copy.
+  const env: NodeJS.ProcessEnv = { ...process.env, ...authEnv(options.token) };
 
   return {
     run: async (cwd, args, runOptions = {}) => {

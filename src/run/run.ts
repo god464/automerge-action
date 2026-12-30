@@ -13,7 +13,7 @@ import {
 import { type RunReport, type RunResult, skippedReport } from './result';
 
 function reportOf(results: readonly RunResult[]): RunReport {
-  return { primary: results[0] ?? { result: 'skipped', pullRequestNumber: undefined } };
+  return { primary: results[0] ?? skippedReport().primary };
 }
 
 function uniqueNumbers(numbers: readonly number[]): readonly number[] {
@@ -37,17 +37,24 @@ async function processAndFanOut(
   return outcome.result;
 }
 
+async function processNumbers(
+  deps: ProcessDeps,
+  repo: RepoRef,
+  numbers: readonly number[],
+): Promise<RunReport> {
+  const results: RunResult[] = [];
+  for (const number of numbers) {
+    results.push(await processAndFanOut(deps, repo, number));
+  }
+
+  return reportOf(results);
+}
+
 async function executePullRequests(
   deps: ProcessDeps,
   target: Extract<EventTargets, { readonly kind: 'pull_requests' }>,
 ): Promise<RunReport> {
-  const numbers = uniqueNumbers(target.numbers);
-  const results: RunResult[] = [];
-  for (const number of numbers) {
-    results.push(await processAndFanOut(deps, target.repo, number));
-  }
-
-  return reportOf(results);
+  return processNumbers(deps, target.repo, uniqueNumbers(target.numbers));
 }
 
 async function executeByCommit(
@@ -68,12 +75,7 @@ async function executeByCommit(
     return skippedReport();
   }
 
-  const results: RunResult[] = [];
-  for (const number of numbers) {
-    results.push(await processAndFanOut(deps, target.repo, number));
-  }
-
-  return reportOf(results);
+  return processNumbers(deps, target.repo, numbers);
 }
 
 async function executeByBase(

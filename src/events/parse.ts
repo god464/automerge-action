@@ -1,9 +1,8 @@
-import type { RepoRef } from '@/domain/pull-request';
-import { assertNever, err, ok, type Result } from '@/result';
+import { numberField, parseRepo, recordOf, stringField } from '@/domain/json';
+import { assertNever, err, isOneOf, ok, type Result } from '@/result';
 
 import {
   type CheckSuiteEvent,
-  type CheckSuiteWebhook,
   EVENT_NAMES,
   type EventName,
   type EventParseError,
@@ -11,40 +10,9 @@ import {
   type PullRequestEvent,
   type PullRequestRef,
   type PullRequestReviewEvent,
-  type PullRequestReviewWebhook,
-  type PullRequestWebhook,
   type StatusEvent,
-  type StatusWebhook,
   type WorkflowRunEvent,
-  type WorkflowRunWebhook,
 } from './event';
-
-function recordOf(value: unknown): Readonly<Record<string, unknown>> | null {
-  return typeof value === 'object' && value !== null
-    ? (value as Readonly<Record<string, unknown>>)
-    : null;
-}
-
-function stringField(record: Readonly<Record<string, unknown>>, key: string): string | null {
-  const value = record[key];
-  return typeof value === 'string' ? value : null;
-}
-
-function numberField(record: Readonly<Record<string, unknown>>, key: string): number | null {
-  const value = record[key];
-  return typeof value === 'number' && Number.isInteger(value) ? value : null;
-}
-
-function repoFrom(value: unknown): RepoRef | null {
-  const record = recordOf(value);
-  if (record == null) return null;
-
-  const ownerRecord = recordOf(record['owner']);
-  const owner = ownerRecord == null ? null : stringField(ownerRecord, 'login');
-  const repo = stringField(record, 'name');
-
-  return owner != null && repo != null ? { owner, repo } : null;
-}
 
 function readPullRequests(value: unknown): readonly PullRequestRef[] | null {
   if (!Array.isArray(value)) return null;
@@ -65,7 +33,7 @@ function malformed(eventName: string, detail: string): Result<never, EventParseE
 }
 
 function isSupportedEventName(value: string): value is EventName {
-  return (EVENT_NAMES as readonly string[]).includes(value);
+  return isOneOf(value, EVENT_NAMES);
 }
 
 function parsePullRequestEvent(
@@ -73,19 +41,14 @@ function parsePullRequestEvent(
   eventName: string,
 ): Result<PullRequestEvent, EventParseError> {
   const pullRequest = recordOf(payload['pull_request']);
-  const repo = repoFrom(payload['repository']);
+  const repo = parseRepo(payload['repository']);
+  const action = stringField(payload, 'action');
   const number = pullRequest == null ? null : numberField(pullRequest, 'number');
 
-  if (stringField(payload, 'action') == null || repo == null || number == null || number <= 0)
+  if (action == null || repo == null || number == null || number <= 0)
     return malformed(eventName, 'missing action, repository, or pull_request.number');
 
-  const event = payload as unknown as PullRequestWebhook;
-  return ok({
-    kind: 'pull_request',
-    action: event.action,
-    repo,
-    pullRequestNumber: event.pull_request.number,
-  });
+  return ok({ kind: 'pull_request', action, repo, pullRequestNumber: number });
 }
 
 function parsePullRequestReviewEvent(
@@ -93,55 +56,38 @@ function parsePullRequestReviewEvent(
 ): Result<PullRequestReviewEvent, EventParseError> {
   const review = recordOf(payload['review']);
   const pullRequest = recordOf(payload['pull_request']);
-  const repo = repoFrom(payload['repository']);
+  const repo = parseRepo(payload['repository']);
+  const action = stringField(payload, 'action');
   const reviewState = review == null ? null : stringField(review, 'state');
   const number = pullRequest == null ? null : numberField(pullRequest, 'number');
 
-  if (
-    stringField(payload, 'action') == null ||
-    repo == null ||
-    reviewState == null ||
-    number == null ||
-    number <= 0
-  )
+  if (action == null || repo == null || reviewState == null || number == null || number <= 0)
     return malformed(
       'pull_request_review',
       'missing action, review.state, repository, or pull_request.number',
     );
 
-  const event = payload as unknown as PullRequestReviewWebhook;
-  return ok({
-    kind: 'pull_request_review',
-    action: event.action,
-    reviewState: event.review.state,
-    repo,
-    pullRequestNumber: event.pull_request.number,
-  });
+  return ok({ kind: 'pull_request_review', action, reviewState, repo, pullRequestNumber: number });
 }
 
 function parseWorkflowRunEvent(
   payload: Readonly<Record<string, unknown>>,
 ): Result<WorkflowRunEvent, EventParseError> {
   const workflowRun = recordOf(payload['workflow_run']);
-  const repo = repoFrom(payload['repository']);
+  const repo = parseRepo(payload['repository']);
+  const action = stringField(payload, 'action');
   const pullRequests = workflowRun == null ? null : readPullRequests(workflowRun['pull_requests']);
 
-  if (
-    stringField(payload, 'action') == null ||
-    workflowRun == null ||
-    repo == null ||
-    pullRequests == null
-  )
+  if (action == null || workflowRun == null || repo == null || pullRequests == null)
     return malformed(
       'workflow_run',
       'missing action, repository, or a valid workflow_run.pull_requests array',
     );
 
-  const event = payload as unknown as WorkflowRunWebhook;
   return ok({
     kind: 'workflow_run',
-    action: event.action,
-    conclusion: event.workflow_run.conclusion,
+    action,
+    conclusion: stringField(workflowRun, 'conclusion'),
     triggerEvent: stringField(workflowRun, 'event'),
     headBranch: stringField(workflowRun, 'head_branch'),
     headSha: stringField(workflowRun, 'head_sha'),
@@ -154,25 +100,20 @@ function parseCheckSuiteEvent(
   payload: Readonly<Record<string, unknown>>,
 ): Result<CheckSuiteEvent, EventParseError> {
   const checkSuite = recordOf(payload['check_suite']);
-  const repo = repoFrom(payload['repository']);
+  const repo = parseRepo(payload['repository']);
+  const action = stringField(payload, 'action');
   const pullRequests = checkSuite == null ? null : readPullRequests(checkSuite['pull_requests']);
 
-  if (
-    stringField(payload, 'action') == null ||
-    checkSuite == null ||
-    repo == null ||
-    pullRequests == null
-  )
+  if (action == null || checkSuite == null || repo == null || pullRequests == null)
     return malformed(
       'check_suite',
       'missing action, repository, or a valid check_suite.pull_requests array',
     );
 
-  const event = payload as unknown as CheckSuiteWebhook;
   return ok({
     kind: 'check_suite',
-    action: event.action,
-    conclusion: event.check_suite.conclusion,
+    action,
+    conclusion: stringField(checkSuite, 'conclusion'),
     headSha: stringField(checkSuite, 'head_sha'),
     repo,
     pullRequests,
@@ -182,14 +123,14 @@ function parseCheckSuiteEvent(
 function parseStatusEvent(
   payload: Readonly<Record<string, unknown>>,
 ): Result<StatusEvent, EventParseError> {
+  const state = stringField(payload, 'state');
   const sha = stringField(payload, 'sha');
-  const repo = repoFrom(payload['repository']);
+  const repo = parseRepo(payload['repository']);
 
-  if (stringField(payload, 'state') == null || sha == null || repo == null)
+  if (state == null || sha == null || repo == null)
     return malformed('status', 'missing state, sha, or repository');
 
-  const event = payload as unknown as StatusWebhook;
-  return ok({ kind: 'status', state: event.state, sha: event.sha, repo });
+  return ok({ kind: 'status', state, sha, repo });
 }
 
 export function parseEvent(

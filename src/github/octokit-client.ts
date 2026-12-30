@@ -1,12 +1,8 @@
 import type { GitHub } from '@actions/github/lib/utils';
 
-import type {
-  BranchRef,
-  MergeableState,
-  PullRequestSnapshot,
-  RepoRef,
-} from '@/domain/pull-request';
-import { err, ok, type Result } from '@/result';
+import { numberField, parseRepo, recordOf, stringField } from '@/domain/json';
+import type { BranchRef, MergeableState, PullRequestSnapshot } from '@/domain/pull-request';
+import { err, isOneOf, ok, type Result } from '@/result';
 
 import type { CompareResult, GitHubClient, GitHubError, MergeBaseResult } from './client';
 
@@ -23,41 +19,12 @@ const KNOWN_MERGEABLE_STATES = [
   'unknown',
 ] as const;
 
-function recordOf(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
-}
-
-function stringField(record: Record<string, unknown>, key: string): string | null {
-  const value = record[key];
-  return typeof value === 'string' ? value : null;
-}
-
-function numberField(record: Record<string, unknown>, key: string): number | null {
-  const value = record[key];
-  return typeof value === 'number' && Number.isInteger(value) ? value : null;
-}
-
 function parseMergeableState(value: string | null): MergeableState | null {
   if (value == null) {
     return null;
   }
 
-  return (KNOWN_MERGEABLE_STATES as readonly string[]).includes(value)
-    ? (value as MergeableState)
-    : 'other';
-}
-
-function parseRepo(value: unknown): RepoRef | null {
-  const record = recordOf(value);
-  if (record == null) {
-    return null;
-  }
-
-  const owner = recordOf(record['owner']);
-  const login = owner == null ? null : stringField(owner, 'login');
-  const repo = stringField(record, 'name');
-
-  return login != null && repo != null ? { owner: login, repo } : null;
+  return isOneOf(value, KNOWN_MERGEABLE_STATES) ? value : 'other';
 }
 
 function parseBranch(value: unknown): BranchRef | null {
@@ -100,56 +67,40 @@ function parsePullRequest(value: unknown): PullRequestSnapshot | null {
   const number = numberField(record, 'number');
   const state = stringField(record, 'state');
   const title = stringField(record, 'title');
-  const baseRecord = recordOf(record['base']);
-  const baseRepo = baseRecord == null ? null : parseRepo(baseRecord['repo']);
   const head = parseBranch(record['head']);
   const base = parseBranch(record['base']);
   const labels = parseLabels(record['labels']);
+  const merged = record['merged'];
+  const draft = record['draft'];
+  const mergeable = record['mergeable'];
+  const mergeableState = record['mergeable_state'];
 
   if (
     number == null ||
     number <= 0 ||
     title == null ||
     (state !== 'open' && state !== 'closed') ||
-    baseRepo == null ||
     head == null ||
     base == null ||
-    labels == null
+    base.repo == null ||
+    labels == null ||
+    (merged !== undefined && typeof merged !== 'boolean') ||
+    (draft !== undefined && typeof draft !== 'boolean') ||
+    (mergeable !== undefined && mergeable !== null && typeof mergeable !== 'boolean') ||
+    (mergeableState !== undefined && mergeableState !== null && typeof mergeableState !== 'string')
   ) {
     return null;
   }
 
-  const merged = record['merged'];
-  const draft = record['draft'];
-  const mergeableValue = record['mergeable'];
-  const mergeableStateValue = record['mergeable_state'];
-
-  if (merged !== undefined && typeof merged !== 'boolean') return null;
-  if (draft !== undefined && typeof draft !== 'boolean') return null;
-  if (
-    mergeableValue !== undefined &&
-    mergeableValue !== null &&
-    typeof mergeableValue !== 'boolean'
-  )
-    return null;
-  if (
-    mergeableStateValue !== undefined &&
-    mergeableStateValue !== null &&
-    typeof mergeableStateValue !== 'string'
-  )
-    return null;
-
   return {
-    repo: baseRepo,
+    repo: base.repo,
     number,
     title,
     state,
     merged: merged === true,
     draft: draft === true,
-    mergeable: typeof mergeableValue === 'boolean' ? mergeableValue : null,
-    mergeableState: parseMergeableState(
-      typeof mergeableStateValue === 'string' ? mergeableStateValue : null,
-    ),
+    mergeable: typeof mergeable === 'boolean' ? mergeable : null,
+    mergeableState: parseMergeableState(typeof mergeableState === 'string' ? mergeableState : null),
     labels,
     head,
     base,
@@ -237,7 +188,7 @@ function headerValue(headers: unknown, name: string): string | null {
 function isRateLimited(
   status: number,
   message: string,
-  error: Record<string, unknown> | null,
+  error: Readonly<Record<string, unknown>> | null,
 ): boolean {
   if (status === 429) return true;
   if (status !== 403) return false;
@@ -282,14 +233,20 @@ function toGitHubError(error: unknown): GitHubError {
   return status == null ? { kind: 'network', message } : { kind: 'server', status, message };
 }
 
+interface RestResponse {
+  readonly data: unknown;
+  readonly status: number;
+  readonly headers: Readonly<Record<string, unknown>>;
+}
+
 async function runRequest<T>(
-  request: () => Promise<unknown>,
-  parse: (data: unknown) => T | null,
+  request: () => Promise<RestResponse>,
+  parse: (response: RestResponse) => T | null,
 ): Promise<Result<T, GitHubError>> {
   try {
-    const data = await request();
-    const parsed = parse(data);
-    return parsed == null
+    const parsed = parse(await request());
+    // null marks an unparseable response; undefined is a valid void result.
+    return parsed === null
       ? err({ kind: 'invalid_response', message: 'unexpected GitHub API response shape' })
       : ok(parsed);
   } catch (error) {
@@ -301,23 +258,20 @@ export function createGitHubClient(octokit: GitHubApi): GitHubClient {
   return {
     getPullRequest: (repo, number) =>
       runRequest(
-        async () =>
-          (
-            await octokit.rest.pulls.get({
-              owner: repo.owner,
-              repo: repo.repo,
-              pull_number: number,
-              headers: { 'if-none-match': '' },
-            })
-          ).data,
-        parsePullRequest,
+        () =>
+          octokit.rest.pulls.get({
+            owner: repo.owner,
+            repo: repo.repo,
+            pull_number: number,
+            headers: { 'if-none-match': '' },
+          }),
+        (response) => parsePullRequest(response.data),
       ),
 
-    listOpenPullRequests: async (repo, filter) => {
-      let lastPage: number | null = null;
-      return runRequest(
-        async () => {
-          const response = await octokit.rest.pulls.list({
+    listOpenPullRequests: (repo, filter) =>
+      runRequest(
+        () =>
+          octokit.rest.pulls.list({
             owner: repo.owner,
             repo: repo.repo,
             state: 'open',
@@ -326,91 +280,79 @@ export function createGitHubClient(octokit: GitHubApi): GitHubClient {
             page: filter.page,
             per_page: filter.perPage,
             base: filter.base,
-          });
-          const lastUrl = response.headers.link?.match(/<([^>]+)>;\s*rel="last"/)?.[1];
-          const page = lastUrl && Number(new URL(lastUrl).searchParams.get('page'));
-          if (typeof page === 'number' && Number.isSafeInteger(page) && page > 0) lastPage = page;
-          return response.data;
+          }),
+        (response) => {
+          const items = parsePullRequestList(response.data);
+          if (items == null) return null;
+
+          const link = response.headers['link'];
+          const lastUrl =
+            typeof link === 'string' ? link.match(/<([^>]+)>;\s*rel="last"/)?.[1] : null;
+          const page = lastUrl == null ? null : Number(new URL(lastUrl).searchParams.get('page'));
+          const lastPage = page != null && Number.isSafeInteger(page) && page > 0 ? page : null;
+          return { items, lastPage };
         },
-        (data) => {
-          const items = parsePullRequestList(data);
-          return items && { items, lastPage };
-        },
-      );
-    },
+      ),
 
     listPullRequestsForCommit: (repo, sha) =>
       runRequest(
-        async () =>
-          (
-            await octokit.rest.repos.listPullRequestsAssociatedWithCommit({
-              owner: repo.owner,
-              repo: repo.repo,
-              commit_sha: sha,
-            })
-          ).data,
-        parseOpenNumberList,
+        () =>
+          octokit.rest.repos.listPullRequestsAssociatedWithCommit({
+            owner: repo.owner,
+            repo: repo.repo,
+            commit_sha: sha,
+          }),
+        (response) => parseOpenNumberList(response.data),
       ),
 
     compareCommits: (repo, base, head) =>
       runRequest(
-        async () =>
-          (
-            await octokit.rest.repos.compareCommitsWithBasehead({
-              owner: repo.owner,
-              repo: repo.repo,
-              basehead: `${base}...${head}`,
-            })
-          ).data,
-        parseCompare,
+        () =>
+          octokit.rest.repos.compareCommitsWithBasehead({
+            owner: repo.owner,
+            repo: repo.repo,
+            basehead: `${base}...${head}`,
+          }),
+        (response) => parseCompare(response.data),
       ),
 
     mergePullRequest: (params) =>
       runRequest(
-        async () =>
-          (
-            await octokit.rest.pulls.merge({
-              owner: params.repo.owner,
-              repo: params.repo.repo,
-              pull_number: params.number,
-              sha: params.sha,
-              merge_method: params.method,
-              ...(params.commitTitle == null ? {} : { commit_title: params.commitTitle }),
-              commit_message: '',
-            })
-          ).data,
-        parseMergeResponse,
+        () =>
+          octokit.rest.pulls.merge({
+            owner: params.repo.owner,
+            repo: params.repo.repo,
+            pull_number: params.number,
+            sha: params.sha,
+            merge_method: params.method,
+            ...(params.commitTitle == null ? {} : { commit_title: params.commitTitle }),
+            commit_message: '',
+          }),
+        (response) => parseMergeResponse(response.data),
       ),
 
-    mergeBaseIntoHead: async (params) => {
-      try {
-        const response = await octokit.rest.repos.merge({
-          owner: params.repo.owner,
-          repo: params.repo.repo,
-          base: params.headRef,
-          head: params.baseRef,
-        });
-        const parsed = parseMergeBaseResponse(response.data, response.status);
-        return parsed == null
-          ? err({ kind: 'invalid_response', message: 'unexpected merge response shape' })
-          : ok(parsed);
-      } catch (error) {
-        return err(toGitHubError(error));
-      }
-    },
+    mergeBaseIntoHead: (params) =>
+      runRequest(
+        () =>
+          octokit.rest.repos.merge({
+            owner: params.repo.owner,
+            repo: params.repo.repo,
+            base: params.headRef,
+            head: params.baseRef,
+          }),
+        (response) => parseMergeBaseResponse(response.data, response.status),
+      ),
 
-    updatePullRequestBranch: async (params) => {
-      try {
-        await octokit.rest.pulls.updateBranch({
-          owner: params.repo.owner,
-          repo: params.repo.repo,
-          pull_number: params.number,
-          expected_head_sha: params.expectedHeadSha,
-        });
-        return ok(undefined);
-      } catch (error) {
-        return err(toGitHubError(error));
-      }
-    },
+    updatePullRequestBranch: (params) =>
+      runRequest(
+        () =>
+          octokit.rest.pulls.updateBranch({
+            owner: params.repo.owner,
+            repo: params.repo.repo,
+            pull_number: params.number,
+            expected_head_sha: params.expectedHeadSha,
+          }),
+        () => undefined,
+      ),
   };
 }
